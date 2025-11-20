@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""
+Clubhouse + Spotify Bot (raw requests queue + runtime Spotify Bearer token)
+- Uses raw requests for Spotify endpoints (GET /v1/me/player/queue, POST /v1/me/player/queue?uri=)
+- Prompts user for Spotify Bearer (access) token at runtime (Option 1)
+- All features: /play (search+play), /p (add to queue), /skip, /back, /pause, /resume, /v, /shuffle, /repeat
+- /q returns up to 7 queued songs using /me/player/queue
+- Admins from admins.txt; admin-only commands: /play, /skip, /back, /v, /title, /mute, /remove
+- /help message <= 280 characters
+- Console + Clubhouse chat commands; active ping; cooldown; logging
+Requirements: pip install requests
+"""
+
+import requests
+import json
+import time
+import random
+import threading
+import logging
+import os
+from datetime import datetime
+from urllib.parse import urlparse, quote_plus
+from collections import deque
+
+# ---------------------------
+# Configuration & Constants
+# ---------------------------
+BASE_URL = "https://www.clubhouseapi.com/api"
+SPOTIFY_API_BASE = "https://api.spotify.com/v1"
+
+C = {
+    "OKGREEN": "\033[92m",
+    "WARNING": "\033[93m",
+    "FAIL": "\033[91m",
+    "ENDC": "\033[0m"
+}
+
+# Cooldowns (seconds)
+COMMAND_COOLDOWN = 5
+ACTIVE_PING_INTERVAL = 60  # seconds
+
+# Help message (<= 280 chars)
+HELP_MESSAGE = (
+    "Commands: /np, /q, /help, /play <song>, /p <song|spotify_url> (queue), /skip, /back, /v <0-100>, "
+    "/pause, /resume, /shuffle on/off, /repeat on/off. Admin: /title <name>, /mute @user, /remove @user. Made with ❤️ by Kaashinadh."
+)
+
+# ---------------------------
+# Logging
+# ---------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+# ---------------------------
+# Global state
+# ---------------------------
+seen_msg_ids = set()
+user_cooldowns = {}         # sender_id -> last_command_timestamp
+admins_set = set()          # loaded from admins.txt
+upcoming_queue = deque(maxlen=50)
+last_song = None
+last_remaining_min = -1
+
+# Will be set at runtime (Spotify access token provided by you)
+spotify_access_token = None
+
+# Clubhouse credentials populated from spotify_credential.json or prompted
+clubhouse_token = None
+room_link = None
+device_id = None  # optional Spotify device id from credentials
+
+# ---------------------------
+# Utilities
+# ---------------------------
+def load_credentials(cred_path="spotify_credential.json"):
+    """Load Clubhouse credentials (and optional device_id). Prompts for missing clubhouse_token/room_link."""
+    creds = {}
+    if os.path.exists(cred_path):
+        with open(cred_path, "r") as f:
+            try:
+                creds = json.load(f)
+            except Exception:
+                creds = {}
+    else:
+        creds = {}
+
+    changed = False
+    if "clubhouse_token" not in creds or not str(creds.get("clubhouse_token","")).strip():
+        creds["clubhouse_token"] = input("Enter your Clubhouse API token: ").strip()
+        changed = True
+    if "room_link" not in creds or not str(creds.get("room_link","")).strip():
+        creds["room_link"] = input("Enter your Clubhouse room link (https://www.clubhouse.com/room/...): ").strip()
+        changed = True
+    # optional device_id (for Spotify)
+    if "device_id" not in creds:
+        creds["device_id"] = creds.get("device_id","").strip()
+
+    if changed:
+        with open(cred_path, "w") as f:
+            json.dump(creds, f, indent=4)
+        logging.info("Saved updated credentials to %s", cred_path)
+
+    return creds
+
+def load_admins(admins_path="admins.txt"):
+    s = set()
+    if os.path.exists(admins_path):
+        with open(admins_path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    s.add(line)
+    else:
+        open(admins_path, "a").close()
+    logging.info("Loaded %d admins from %s", len(s), admins_path)
+    return s
+
+def ms_to_min_sec(ms):
+    minutes = int(ms // 60000)
+    seconds = int((ms % 60000) // 1000)
+    return f"{minutes}:{seconds:02d}"
+
+def get_remaining_time(progress_ms, duration_ms):
+    remaining_ms = max(duration_ms - progress_ms, 0)
+    return ms_to_min_sec(remaining_ms)
+
+def get_room_id(room_link_local):
+    parsed = urlparse(room_link_local)
+    return parsed.path.split("/")[-1]
+
+def get_headers_clubhouse(token_local):
+    return {"Authorization": f"Token {token_local}", "Content-Type": "application/json"}
+
+def get_headers_spotify(token_local):
+    return {"Authorization": f"Bearer {token_local}"}
+
+# ---------------------------
+# Spotify helpers (raw requests)
+# ---------------------------
+def spotify_get_queue(access_token_local):
+    """GET /v1/me/player/queue -> returns JSON or None"""
+    try:
+        url = f"{SPOTIFY_API_BASE}/me/player/queue"
+        headers = get_headers_spotify(access_token_local)
+        r = requests.get(url, headers=headers, timeout=10)
+        if not r.ok:
+            logging.warning("Spotify queue fetch failed: %s", r.text)
+            return None
+        return r.json()
+    except Exception as e:
+        logging.exception("spotify_get_queue error: %s", e)
+        return None
+
+def spotify_add_to_queue(access_token_local, track_uri, device_id_local=None):
+    """POST /v1/me/player/queue?uri=<track_uri>&device_id=<id>"""
+    try:
+        url = f"{SPOTIFY_API_BASE}/me/player/queue?uri={quote_plus(track_uri)}"
+        if device_id_local:
+            url += f"&device_id={device_id_local}"
+        headers = get_headers_spotify(access_token_local)
+        r = requests.post(url, headers=headers, timeout=10)
+        if r.status_code in (204, 200):
+            return True
+        logging.warning("spotify_add_to_queue failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_add_to_queue error: %s", e)
+        return False
+
+def spotify_play_track_simple(access_token_local, track_uri, device_id_local=None):
+    """PUT /v1/me/player/play with URIs body - raw request"""
+    try:
+        url = f"{SPOTIFY_API_BASE}/me/player/play"
+        if device_id_local:
+            url += f"?device_id={device_id_local}"
+        headers = get_headers_spotify(access_token_local)
+        headers["Content-Type"] = "application/json"
+        payload = {"uris": [track_uri]}
+        r = requests.put(url, headers=headers, json=payload, timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_play_track_simple failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_play_track_simple error: %s", e)
+        return False
+
+def spotify_next(access_token_local, device_id_local=None):
+    try:
+        url = f"{SPOTIFY_API_BASE}/me/player/next"
+        if device_id_local:
+            url += f"?device_id={device_id_local}"
+        r = requests.post(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_next failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_next error: %s", e)
+        return False
+
+def spotify_previous(access_token_local, device_id_local=None):
+    try:
+        url = f"{SPOTIFY_API_BASE}/me/player/previous"
+        if device_id_local:
+            url += f"?device_id={device_id_local}"
+        r = requests.post(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_previous failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_previous error: %s", e)
+        return False
+
+def spotify_pause(access_token_local, device_id_local=None):
+    try:
+        url = f"{SPOTIFY_API_BASE}/me/player/pause"
+        if device_id_local:
+            url += f"?device_id={device_id_local}"
+        r = requests.put(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_pause failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_pause error: %s", e)
+        return False
+
+def spotify_resume(access_token_local, device_id_local=None):
+    try:
+        url = f"{SPOTIFY_API_BASE}/me/player/play"
+        if device_id_local:
+            url += f"?device_id={device_id_local}"
+        r = requests.put(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_resume failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_resume error: %s", e)
+        return False
+
+def spotify_set_volume(access_token_local, percent, device_id_local=None):
+    try:
+        percent = max(0, min(100, int(percent)))
+        url = f"{SPOTIFY_API_BASE}/me/player/volume?volume_percent={percent}"
+        if device_id_local:
+            url += f"&device_id={device_id_local}"
+        r = requests.put(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_set_volume failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_set_volume error: %s", e)
+        return False
+
+def spotify_set_shuffle(access_token_local, state, device_id_local=None):
+    try:
+        s = "true" if state else "false"
+        url = f"{SPOTIFY_API_BASE}/me/player/shuffle?state={s}"
+        if device_id_local:
+            url += f"&device_id={device_id_local}"
+        r = requests.put(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_set_shuffle failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_set_shuffle error: %s", e)
+        return False
+
+def spotify_set_repeat(access_token_local, mode, device_id_local=None):
+    try:
+        if mode not in ("off", "track", "context"):
+            mode = "off"
+        url = f"{SPOTIFY_API_BASE}/me/player/repeat?state={mode}"
+        if device_id_local:
+            url += f"&device_id={device_id_local}"
+        r = requests.put(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if r.status_code in (204, 202):
+            return True
+        logging.warning("spotify_set_repeat failed: %s", r.text)
+        return False
+    except Exception as e:
+        logging.exception("spotify_set_repeat error: %s", e)
+        return False
+
+def spotify_search_first_track(access_token_local, query):
+    """Search Spotify and return first track item (raw requests)."""
+    try:
+        q = quote_plus(query)
+        url = f"{SPOTIFY_API_BASE}/search?q={q}&type=track&limit=1"
+        r = requests.get(url, headers=get_headers_spotify(access_token_local), timeout=10)
+        if not r.ok:
+            logging.warning("Spotify search failed: %s", r.text)
+            return None
+        data = r.json()
+        items = data.get("tracks", {}).get("items", [])
+        if not items:
+            return None
+        return items[0]
+    except Exception as e:
+        logging.exception("spotify_search_first_track error: %s", e)
+        return None
+
+# ---------------------------
+# Clubhouse helpers
+# ---------------------------
+def send_to_clubhouse(token_local, room_link_local, message):
+    try:
+        room = get_room_id(room_link_local)
+        url = f"{BASE_URL}/send_channel_message"
+        payload = {"channel": room, "message": message}
+        r = requests.post(url, headers=get_headers_clubhouse(token_local), json=payload, timeout=10)
+        if not r.ok:
+            logging.warning("Clubhouse send error: %s", r.text)
+            return False
+        return True
+    except Exception as e:
+        logging.exception("send_to_clubhouse error: %s", e)
+        return False
+
+def fetch_latest_messages(token_local, room_link_local):
+    try:
+        room = get_room_id(room_link_local)
+        url = f"{BASE_URL}/get_channel_messages?channel={room}"
+        r = requests.get(url, headers=get_headers_clubhouse(token_local), timeout=10)
+        if not r.ok:
+            logging.warning("fetch_latest_messages returned non-ok: %s", r.text)
+            return []
+        data = r.json()
+        if isinstance(data, dict):
+            return data.get("messages", [])
+        elif isinstance(data, list):
+            return data
+        else:
+            return []
+    except Exception as e:
+        logging.exception("fetch_latest_messages error: %s", e)
+        return []
+
+def attempt_set_title(clubhouse_token_local, room_link_local, title):
+    try:
+        room = get_room_id(room_link_local)
+        url = f"{BASE_URL}/set_channel_title"
+        payload = {"channel": room, "title": title}
+        r = requests.post(url, headers=get_headers_clubhouse(clubhouse_token_local), json=payload, timeout=10)
+        if not r.ok:
+            logging.warning("set_channel_title failed: %s", r.text)
+            return False
+        return True
+    except Exception as e:
+        logging.exception("set_channel_title error: %s", e)
+        return False
+
+def attempt_mute_user(clubhouse_token_local, room_link_local, user_id):
+    try:
+        room = get_room_id(room_link_local)
+        url = f"{BASE_URL}/mute_user"
+        payload = {"channel": room, "user_id": user_id}
+        r = requests.post(url, headers=get_headers_clubhouse(clubhouse_token_local), json=payload, timeout=10)
+        if not r.ok:
+            logging.warning("mute_user failed: %s", r.text)
+            return False
+        return True
+    except Exception as e:
+        logging.exception("mute_user error: %s", e)
+        return False
+
+def attempt_remove_user(clubhouse_token_local, room_link_local, user_id):
+    try:
+        room = get_room_id(room_link_local)
+        url = f"{BASE_URL}/remove_user"
+        payload = {"channel": room, "user_id": user_id}
+        r = requests.post(url, headers=get_headers_clubhouse(clubhouse_token_local), json=payload, timeout=10)
+        if not r.ok:
+            logging.warning("remove_user failed: %s", r.text)
+            return False
+        return True
+    except Exception as e:
+        logging.exception("remove_user error: %s", e)
+        return False
+
+# ---------------------------
+# Command handling
+# ---------------------------
+def is_admin(sender_id):
+    return str(sender_id) in admins_set
+
+def check_cooldown(sender_id):
+    now_ts = time.time()
+    last = user_cooldowns.get(str(sender_id), 0)
+    if now_ts - last < COMMAND_COOLDOWN:
+        return False
+    user_cooldowns[str(sender_id)] = now_ts
+    return True
+
+def unauthorized_reply(clubhouse_token_local, room_link_local, sender_display_name):
+    send_to_clubhouse(clubhouse_token_local, room_link_local,
+                      f"❌ @{sender_display_name} You are not authorized to use this command.")
+
+def handle_command(clubhouse_token_local, room_link_local, command_text, sender_id=None, sender_display_name="Unknown"):
+    """
+    Handles commands from clubhouse chat or console.
+    Uses global spotify_access_token (provided at runtime).
+    """
+    global last_song, last_remaining_min
+
+    cmd = command_text.strip()
+    if not cmd:
+        return
+
+    # cooldown (console bypass)
+    if sender_id and str(sender_id) != "console":
+        if not check_cooldown(sender_id):
+            logging.debug("Cooldown active for %s", sender_id)
+            return
+
+    lower = cmd.lower()
+    first = lower.split()[0] if lower.split() else lower
+
+    # HELP
+    if lower in ("/help", "#help", "!help"):
+        send_to_clubhouse(clubhouse_token_local, room_link_local, HELP_MESSAGE)
+        return
+
+    # NP (uses spotify_access_token)
+    if lower in ("/np", "/song"):
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing. Restart and paste token at prompt.")
+            return
+        # fetch currently playing
+        try:
+            url = f"{SPOTIFY_API_BASE}/me/player/currently-playing"
+            r = requests.get(url, headers=get_headers_spotify(spotify_access_token), timeout=10)
+            if r.status_code == 204 or not r.ok:
+                send_to_clubhouse(clubhouse_token_local, room_link_local, "🎵 Nothing is playing right now.")
+                return
+            data = r.json()
+            item = data.get("item", {})
+            if not item:
+                send_to_clubhouse(clubhouse_token_local, room_link_local, "🎵 Nothing is playing right now.")
+                return
+            song = item.get("name", "Unknown")
+            artists = ", ".join([a.get("name","") for a in item.get("artists",[])])
+            album = item.get("album",{}).get("name","")
+            progress = data.get("progress_ms",0)
+            duration = item.get("duration_ms",1)
+            percent = int(progress/duration*100) if duration else 0
+            remaining = get_remaining_time(progress, duration)
+            style = random.choice([
+                f"🎧 Now Spinning: {song} — {artists} 🎶 ({album}) [{percent}%]\n⏳ Remaining: {remaining}",
+                f"🎵 {song} by {artists} — Album: {album}\nProgress: {percent}% | ⏰ {remaining} left",
+                f"🎶 Currently Vibing To → {song} 💫 by {artists}\nAlbum: {album} | ⏳ {remaining} left"
+            ])
+            send_to_clubhouse(clubhouse_token_local, room_link_local, style)
+        except Exception as e:
+            logging.exception("NP fetch error: %s", e)
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to fetch now playing.")
+        return
+
+    # /q - Spotify queue (raw)
+    if first in ("/q", "#info", "/queue"):
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing. Restart and paste token at prompt.")
+            return
+        qdata = spotify_get_queue(spotify_access_token)
+        if not qdata:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "🎵 Could not fetch queue or no queue available.")
+            return
+        # qdata often contains 'currently_playing' and 'queue' list
+        try:
+            queue_items = qdata.get("queue", [])
+            # show up to next 7
+            if not queue_items:
+                send_to_clubhouse(clubhouse_token_local, room_link_local, "🎵 Queue is empty.")
+                return
+            msg_lines = ["🎶 Upcoming (next):"]
+            for i, item in enumerate(queue_items[:7], start=1):
+                name = item.get("name") or item.get("track", {}).get("name", "Unknown")
+                artists = ", ".join([a.get("name","") for a in (item.get("artists") or item.get("track",{}).get("artists",[]))])
+                msg_lines.append(f"{i}. {name} — {artists}")
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "\n".join(msg_lines))
+        except Exception as e:
+            logging.exception("Error formatting queue: %s", e)
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to show queue.")
+        return
+
+    # Admin-only commands check
+    admin_cmds = ("/play", "/p", "/skip", "/back", "/pause", "/resume", "/v", "/shuffle", "/repeat", "/title", "/mute", "/remove")
+    if first in admin_cmds:
+        if not is_admin(sender_id):
+            unauthorized_reply(clubhouse_token_local, room_link_local, sender_display_name)
+            return
+
+    # /p add to Spotify queue by search or URL
+    if first == "/p":
+        args = cmd[len("/p"):].strip()
+        if not args:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /p <song name or spotify track url>")
+            return
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing. Restart and paste token at prompt.")
+            return
+        # If spotify url with track id
+        track_uri = None
+        if "open.spotify.com/track/" in args or args.startswith("spotify:track:"):
+            try:
+                if args.startswith("spotify:track:"):
+                    track_uri = args.strip()
+                else:
+                    track_id = args.split("/track/")[-1].split("?")[0]
+                    track_uri = f"spotify:track:{track_id}"
+            except Exception:
+                track_uri = None
+        else:
+            found = spotify_search_first_track(spotify_access_token, args)
+            if not found:
+                send_to_clubhouse(clubhouse_token_local, room_link_local, f"❌ Could not find track for: {args}")
+                return
+            track_uri = found.get("uri")
+            nice_name = f"{found.get('name')} — {', '.join([a.get('name','') for a in found.get('artists',[])])}"
+            upcoming_queue.append(nice_name)
+
+        if not track_uri:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "❌ Unable to determine track URI.")
+            return
+
+        ok = spotify_add_to_queue(spotify_access_token, track_uri, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"➕ Added to queue: {args}")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to add to queue.")
+        return
+
+    # /play (search and play immediately)
+    if first == "/play":
+        args = cmd[len("/play"):].strip()
+        if not args:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /play <song name or spotify url>")
+            return
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        track_uri = None
+        if "open.spotify.com/track/" in args or args.startswith("spotify:track:"):
+            try:
+                if args.startswith("spotify:track:"):
+                    track_uri = args.strip()
+                else:
+                    track_id = args.split("/track/")[-1].split("?")[0]
+                    track_uri = f"spotify:track:{track_id}"
+            except Exception:
+                track_uri = None
+        else:
+            found = spotify_search_first_track(spotify_access_token, args)
+            if not found:
+                send_to_clubhouse(clubhouse_token_local, room_link_local, f"❌ Could not find track for: {args}")
+                return
+            track_uri = found.get("uri")
+            nice_name = f"{found.get('name')} — {', '.join([a.get('name','') for a in found.get('artists',[])])}"
+            upcoming_queue.append(nice_name)
+
+        if not track_uri:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "❌ Unable to determine track URI.")
+            return
+
+        ok = spotify_play_track_simple(spotify_access_token, track_uri, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"▶️ Playing: {args}")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to start playback.")
+        return
+
+    # /skip
+    if first == "/skip":
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        ok = spotify_next(spotify_access_token, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⏭️ Skipped to next track.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to skip track.")
+        return
+
+    # /back
+    if first == "/back":
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        ok = spotify_previous(spotify_access_token, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⏮️ Playing previous track.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to go to previous track.")
+        return
+
+    # /pause
+    if first == "/pause":
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        ok = spotify_pause(spotify_access_token, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⏸️ Playback paused.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to pause playback.")
+        return
+
+    # /resume
+    if first == "/resume":
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        ok = spotify_resume(spotify_access_token, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "▶️ Playback resumed.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to resume playback.")
+        return
+
+    # /v
+    if first == "/v":
+        parts = cmd.split()
+        if len(parts) < 2:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /v <0-100>")
+            return
+        try:
+            pct = int(parts[1])
+        except Exception:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /v <0-100>")
+            return
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        ok = spotify_set_volume(spotify_access_token, pct, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"🔊 Volume set to {pct}%")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to set volume.")
+        return
+
+    # /shuffle
+    if first == "/shuffle":
+        parts = cmd.split()
+        if len(parts) < 2 or parts[1].lower() not in ("on", "off"):
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /shuffle on|off")
+            return
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        state = parts[1].lower() == "on"
+        ok = spotify_set_shuffle(spotify_access_token, state, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"🔀 Shuffle {'enabled' if state else 'disabled'}.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to change shuffle state.")
+        return
+
+    # /repeat
+    if first == "/repeat":
+        parts = cmd.split()
+        if len(parts) < 2 or parts[1].lower() not in ("off", "track", "context"):
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /repeat off|track|context")
+            return
+        if not spotify_access_token:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Spotify access token missing.")
+            return
+        mode = parts[1].lower()
+        ok = spotify_set_repeat(spotify_access_token, mode, device_id)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"🔁 Repeat set to {mode}.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to set repeat mode.")
+        return
+
+    # /title (admin)
+    if first == "/title":
+        title_text = cmd[len("/title"):].strip()
+        if not title_text:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /title <new room title>")
+            return
+        ok = attempt_set_title(clubhouse_token_local, room_link_local, title_text)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"✅ Room title updated to: {title_text}")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "⚠️ Failed to set title (endpoint may differ).")
+        return
+
+    # /mute
+    if first == "/mute":
+        parts = cmd.split()
+        if len(parts) < 2:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /mute @user_id_or_userid")
+            return
+        target = parts[1].lstrip("@")
+        ok = attempt_mute_user(clubhouse_token_local, room_link_local, target)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"🔇 User {target} muted.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"⚠️ Failed to mute {target}.")
+        return
+
+    # /remove
+    if first == "/remove":
+        parts = cmd.split()
+        if len(parts) < 2:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, "Usage: /remove @user_id_or_userid")
+            return
+        target = parts[1].lstrip("@")
+        ok = attempt_remove_user(clubhouse_token_local, room_link_local, target)
+        if ok:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"❌ User {target} removed from room.")
+        else:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"⚠️ Failed to remove {target}.")
+        return
+
+    logging.debug("Unknown or unhandled command: %s", cmd)
+
+# ---------------------------
+# Message fetch loop (thread)
+# ---------------------------
+def fetch_messages_loop(clubhouse_token_local, room_link_local, bot_user_id_local):
+    global seen_msg_ids
+    url = f"{BASE_URL}/get_channel_messages?channel={get_room_id(room_link_local)}"
+    logging.info("Starting message fetch loop for room %s", get_room_id(room_link_local))
+    while True:
+        try:
+            r = requests.get(url, headers=get_headers_clubhouse(clubhouse_token_local), timeout=10)
+            if r.status_code != 200:
+                logging.debug("fetch messages returned %s", r.status_code)
+                time.sleep(1)
+                continue
+            data = r.json()
+            if isinstance(data, dict):
+                msgs = data.get("messages", [])
+            elif isinstance(data, list):
+                msgs = data
+            else:
+                msgs = []
+
+            for msg in msgs:
+                msg_id = msg.get("message_id") or msg.get("id")
+                if not msg_id:
+                    continue
+                mid = str(msg_id)
+                if mid in seen_msg_ids:
+                    continue
+                seen_msg_ids.add(mid)
+
+                text = msg.get("message") or msg.get("text") or ""
+                user_profile = msg.get("user_profile") or {}
+                sender_id = user_profile.get("id") or user_profile.get("user_id") or "unknown"
+                display_name = user_profile.get("name") or user_profile.get("display_name") or "Unknown"
+
+                print(f"{C['OKGREEN']}[{display_name}]:{C['ENDC']} {text}")
+
+                if isinstance(text, str) and text.strip():
+                    handle_command(clubhouse_token_local, room_link_local, text.strip(),
+                                   sender_id, display_name)
+        except Exception as e:
+            logging.exception("Error in fetch_messages_loop: %s", e)
+        time.sleep(1)
+
+# ---------------------------
+# Console command loop (thread)
+# ---------------------------
+def console_loop(clubhouse_token_local, room_link_local):
+    logging.info("Console command thread started. Type /help for commands.")
+    while True:
+        try:
+            text = input()
+            if not text:
+                continue
+            handle_command(clubhouse_token_local, room_link_local, text.strip(),
+                           sender_id="console", sender_display_name="Console")
+        except Exception as e:
+            logging.exception("Error in console_loop: %s", e)
+            time.sleep(1)
+
+# ---------------------------
+# Active ping & remaining updater loop
+# ---------------------------
+def active_ping_and_remaining_loop(clubhouse_token_local, room_link_local):
+    global last_song, last_remaining_min
+    while True:
+        try:
+            send_to_clubhouse(clubhouse_token_local, room_link_local, f"🔔 Active: bot is alive — {datetime.now().strftime('%H:%M:%S')}")
+            # check now playing and remaining updates (if spotify_access_token provided)
+            if spotify_access_token:
+                try:
+                    r = requests.get(f"{SPOTIFY_API_BASE}/me/player/currently-playing", headers=get_headers_spotify(spotify_access_token), timeout=10)
+                    if r.status_code == 200:
+                        data = r.json()
+                        item = data.get("item", {})
+                        if item:
+                            song = item.get("name")
+                            progress = data.get("progress_ms", 0)
+                            duration = item.get("duration_ms", 1)
+                            if song != last_song:
+                                # post now playing
+                                style, sname, artists, album, progress, duration = None, song, ", ".join([a.get("name","") for a in item.get("artists",[])]), item.get("album",{}).get("name",""), progress, duration
+                                msg = f"🎧 Now Spinning: {sname} — {artists} ({album})"
+                                send_to_clubhouse(clubhouse_token_local, room_link_local, msg)
+                                last_song = song
+                                last_remaining_min = -1
+                                upcoming_queue.append(song)
+                            remaining_ms = max(duration - progress, 0)
+                            remaining_min = int(remaining_ms / 60000)
+                            if remaining_min != last_remaining_min:
+                                remaining_str = get_remaining_time(progress, duration)
+                                remaining_styles = [
+                                    f"⏳ {remaining_str} left in this vibe 🎧",
+                                    f"🕒 Still going strong — {remaining_str} to go!",
+                                    f"🎶 Hang tight, {remaining_str} left for this jam!"
+                                ]
+                                send_to_clubhouse(clubhouse_token_local, room_link_local, random.choice(remaining_styles))
+                                last_remaining_min = remaining_min
+                except Exception as e:
+                    logging.exception("active ping now-playing check error: %s", e)
+        except Exception as e:
+            logging.exception("active_ping_and_remaining_loop error: %s", e)
+        time.sleep(ACTIVE_PING_INTERVAL)
+
+# ---------------------------
+# Main Entrypoint
+# ---------------------------
+if __name__ == "__main__":
+    # Prompt for Spotify access token at runtime (Option 1)
+    print("Paste your Spotify Bearer (access) token. This token will be used for GET/POST queue and playback endpoints.")
+    print("If you prefer to use refresh_token-based flow, modify the script accordingly.")
+    spotify_access_token = input("Enter Spotify Bearer token (starts with 'BQ...' typically): ").strip()
+    if not spotify_access_token:
+        logging.warning("No Spotify access token provided. Spotify commands will not work until restarted with a token.")
+    # Load clubhouse credentials (prompts if missing)
+    creds = load_credentials()
+    clubhouse_token = creds.get("clubhouse_token")
+    room_link = creds.get("room_link")
+    device_id = creds.get("device_id") or None
+
+    # Load admins
+    admins_set = load_admins("admins.txt")
+
+    # Send launch message
+    try:
+        send_to_clubhouse(clubhouse_token, room_link, "🤖 Bot is online! Type /help to see available commands.")
+    except Exception as e:
+        logging.exception("Failed to send launch message: %s", e)
+
+    # Start threads
+    fetch_thread = threading.Thread(target=fetch_messages_loop, args=(clubhouse_token, room_link, None), daemon=True)
+    fetch_thread.start()
+
+    console_thread = threading.Thread(target=console_loop, args=(clubhouse_token, room_link), daemon=True)
+    console_thread.start()
+
+    ping_thread = threading.Thread(target=active_ping_and_remaining_loop, args=(clubhouse_token, room_link), daemon=True)
+    ping_thread.start()
+
+    try:
+        while True:
+            time.sleep(30)
+    except KeyboardInterrupt:
+        logging.info("Shutting down.")
+        exit(0)
